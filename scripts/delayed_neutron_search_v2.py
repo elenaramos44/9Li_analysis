@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Stage-6 delayed-neutron search (v2)
 
@@ -15,7 +14,7 @@ Changes with respect to v1
    the shoulders of large bursts survived with exactly nhits_max hits (the spike
    at nHits=50). Now the merge uses all windows and nhits_max is applied to the
    representative. --legacy-nhits-cut restores the v1 behaviour.
-6. Every prompt is logged with its status (Delayed_Li9_status_chunk_*.pkl).
+6. Every prompt is logged with its status (Delayed_Li9_status_chunk_*.pkl).\n7. Uses the WCTE Stage-3 multilateration implementation and saves full fit diagnostics.\n8. Delayed windows are 10 ns by default; an additional median-based nHits threshold is applied..
 
 Time axes
 ---------
@@ -39,7 +38,7 @@ import awkward as ak
 import uproot
 
 sys.path.append("/scratch/elena/9Li")
-import functions_multilateration
+import functions_multilateration_wcte_version as functions_multilateration
 
 
 BASE_DIR = "/scratch/elena/9Li/results"
@@ -84,6 +83,25 @@ def find_delayed_candidates(times, window_ns, nhits_min, rms_cut_ns, nhits_max=N
     return out
 
 
+def median_multiplicity_threshold(times, window_ns, factor=8.0, floor=10.0):
+    """
+    Compute max(floor, factor * median multiplicity) from hit-aligned
+    sliding windows across this prompt's delayed-search interval.
+
+    The median is taken over the hit-aligned window counts, including windows
+    with fewer than the final candidate minimum. This makes the definition
+    explicit and reproducible.
+    """
+    times = np.sort(np.asarray(times, dtype=float))
+    if len(times) == 0:
+        return float(floor), np.nan
+
+    stops = np.searchsorted(times, times + window_ns, side="left")
+    counts = stops - np.arange(len(times))
+    median = float(np.median(counts))
+    return float(max(floor, factor * median)), median
+
+
 def deduplicate_candidates(candidates, window_ns):
     """
     Merge overlapping windows that describe the same light cluster.
@@ -124,10 +142,15 @@ def reconstruct_delayed_candidate(times, mpmt_ids, pmt_ids):
         "delayed_x": np.nan,
         "delayed_y": np.nan,
         "delayed_z": np.nan,
+        "vertex_chi2": np.nan,
+        "vertex_ndof": np.nan,
         "vertex_chi2_ndof": np.nan,
+        "vertex_p_value": np.nan,
         "n_hits_used": np.nan,
+        "fit_error": "",
     }
     if len(times) == 0:
+        result["fit_error"] = "empty_candidate"
         return result
 
     try:
@@ -135,22 +158,32 @@ def reconstruct_delayed_candidate(times, mpmt_ids, pmt_ids):
             times, mpmt_ids, pmt_ids,
             sigma_t=1.0,
             early_window_ns=100.0,
-            robust_loss="soft_l1",
+            robust_loss="huber",
         )
         if vertex is None:
+            result["fit_error"] = "multilateration_returned_none"
             return result
 
-        result["fit_success"] = True
+        result["fit_success"] = bool(vertex.get("success", False))
         for key, outkey in (("x", "delayed_x"), ("y", "delayed_y"), ("z", "delayed_z")):
             if key in vertex and vertex[key] is not None:
                 result[outkey] = float(np.asarray(vertex[key]).reshape(-1)[0])
-        if vertex.get("chi2_ndof") is not None:
-            result["vertex_chi2_ndof"] = float(np.asarray(vertex["chi2_ndof"]).reshape(-1)[0])
-        if vertex.get("n_hits_used") is not None:
-            result["n_hits_used"] = float(np.asarray(vertex["n_hits_used"]).reshape(-1)[0])
+
+        for key, outkey in (
+            ("chi2", "vertex_chi2"),
+            ("ndof", "vertex_ndof"),
+            ("chi2_ndof", "vertex_chi2_ndof"),
+            ("p_value", "vertex_p_value"),
+            ("n_hits_used", "n_hits_used"),
+        ):
+            if vertex.get(key) is not None:
+                result[outkey] = float(np.asarray(vertex[key]).reshape(-1)[0])
+
+        if not result["fit_success"]:
+            result["fit_error"] = str(vertex.get("message", "fit_unsuccessful"))
 
     except Exception as exc:
-        result["fit_error"] = str(exc)
+        result["fit_error"] = repr(exc)
 
     return result
 
@@ -265,9 +298,13 @@ def parse_args():
     # --- delayed search ---
     p.add_argument("--gap-us", type=float, default=5.0)
     p.add_argument("--search-us", type=float, default=150.0)
-    p.add_argument("--window-ns", type=float, default=5.0)
+    p.add_argument("--window-ns", type=float, default=10.0)
     p.add_argument("--nhits-min", type=int, default=10)
     p.add_argument("--nhits-max", type=int, default=50)
+    p.add_argument("--median-threshold-factor", type=float, default=8.0,
+                   help="Additional threshold: max(10, factor * median window multiplicity).")
+    p.add_argument("--median-threshold-floor", type=float, default=10.0,
+                   help="Floor for the additional median-based threshold.")
     p.add_argument("--rms-cut-ns", type=float, default=10.0)
     p.add_argument("--delayed-chi2-max", type=float, default=float("inf"))
     p.add_argument("--dr-max-cm", type=float, default=20.0)
@@ -524,8 +561,17 @@ def main():
 
             coverage_us = float((np.max(search_times) - search_start_ns) / 1e3) if len(search_times) else 0.0
 
+            median_threshold, median_nhits = median_multiplicity_threshold(
+                search_times, args.window_ns,
+                factor=args.median_threshold_factor,
+                floor=args.median_threshold_floor,
+            )
+            # Apply the slide's additional criterion as a strict nHits threshold.
+            effective_nhits_min = max(
+                args.nhits_min, int(np.floor(median_threshold)) + 1
+            )
             raw = find_delayed_candidates(
-                search_times, args.window_ns, args.nhits_min, args.rms_cut_ns,
+                search_times, args.window_ns, effective_nhits_min, args.rms_cut_ns,
                 nhits_max=args.nhits_max if args.legacy_nhits_cut else None,
             )
             n_windows += len(raw)
@@ -568,8 +614,15 @@ def main():
                     "fit_success": reco["fit_success"],
                     "delayed_nhits": candidate["nhits"],
                     "delayed_t_rms_ns": candidate["t_rms"],
+                    "vertex_chi2": reco["vertex_chi2"],
+                    "vertex_ndof": reco["vertex_ndof"],
                     "vertex_chi2_ndof": reco["vertex_chi2_ndof"],
+                    "vertex_p_value": reco["vertex_p_value"],
                     "n_hits_used": reco["n_hits_used"],
+                    "fit_error": reco["fit_error"],
+                    "median_nhits_search": median_nhits,
+                    "median_threshold": median_threshold,
+                    "effective_nhits_min": effective_nhits_min,
                     "delta_t_us": (candidate["time"] - prompt_abs_ns) / 1e3,
                     "prompt_x": prompt_x, "prompt_y": prompt_y, "prompt_z": prompt_z,
                     "delayed_x": reco["delayed_x"], "delayed_y": reco["delayed_y"],
@@ -607,6 +660,9 @@ def main():
                 "search_start_ms": search_start_ns / 1e6, "search_stop_ms": search_stop_ns / 1e6,
                 "gap_us": args.gap_us, "search_us": args.search_us,
                 "coverage_us": coverage_us, "n_raw_hits_in_search": len(search_times),
+                "median_nhits_search": median_nhits,
+                "median_threshold": median_threshold,
+                "effective_nhits_min": effective_nhits_min,
                 "n_delayed_windows": len(raw), "n_delayed_clusters": len(candidates),
                 "n_delayed_spatial": len(spatial),
                 "n_delayed_candidates": int(selected is not None),
@@ -641,8 +697,15 @@ def main():
                 "n_overlapping_windows": cand["n_overlapping_windows"],
                 "delayed_x": reco["delayed_x"], "delayed_y": reco["delayed_y"],
                 "delayed_z": reco["delayed_z"],
+                "vertex_chi2": reco["vertex_chi2"],
+                "vertex_ndof": reco["vertex_ndof"],
                 "vertex_chi2_ndof": reco["vertex_chi2_ndof"],
+                "vertex_p_value": reco["vertex_p_value"],
                 "fit_success": reco["fit_success"], "n_hits_used": reco["n_hits_used"],
+                "fit_error": reco["fit_error"],
+                "median_nhits_search": median_nhits,
+                "median_threshold": median_threshold,
+                "effective_nhits_min": effective_nhits_min,
                 "dR_cm": selected["dR"],
                 "coverage_us": coverage_us, "n_raw_hits_in_search": len(search_times),
             }
