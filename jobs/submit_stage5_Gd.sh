@@ -151,7 +151,7 @@ JOB_OUT_6=$(sbatch \
     --array="${ARRAY_RANGE_6}" \
     --dependency="afterok:${JOB_ID}" \
     --export=ALL,EXTRA_ARGS="${EXTRA_FLAGS}",CHUNK_MAP="${CHUNK_MAP}" \
-    "${JOBS_DIR}/run_delayed_Gd.sh")
+    "${JOBS_DIR}/submit_stage6_Gd.sh")
 
 STATUS=$?
 

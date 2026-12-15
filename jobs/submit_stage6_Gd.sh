@@ -19,10 +19,9 @@ SCRIPT=/scratch/elena/9Li/scripts/delayed_neutron_search_v2.py
 TASK_ID=${SLURM_ARRAY_TASK_ID}
 
 # Select the appropriate chunk map
-if [[ "$EXTRA_ARGS" == *"--bkg"* ]]; then
-    CHUNK_MAP="/scratch/elena/9Li/results/Gd_chunk_map_bkg.pkl"
-else
-    CHUNK_MAP="/scratch/elena/9Li/results/Gd_chunk_map_signal.pkl"
+if [[ -z "$CHUNK_MAP" || ! -f "$CHUNK_MAP" ]]; then
+    echo "ERROR: Invalid or missing CHUNK_MAP: ${CHUNK_MAP}"
+    exit 1
 fi
 
 python3 "$SCRIPT" \
