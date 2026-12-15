@@ -14,7 +14,19 @@ Changes with respect to v1
    the shoulders of large bursts survived with exactly nhits_max hits (the spike
    at nHits=50). Now the merge uses all windows and nhits_max is applied to the
    representative. --legacy-nhits-cut restores the v1 behaviour.
-6. Every prompt is logged with its status (Delayed_Li9_status_chunk_*.pkl).\n7. Uses the WCTE Stage-3 multilateration implementation and saves full fit diagnostics.\n8. Delayed windows are 10 ns by default; an additional median-based nHits threshold is applied..
+6. Every prompt is logged with its status (Delayed_Li9_status_chunk_*.pkl).
+7. Uses the WCTE Stage-3 multilateration implementation and saves full fit diagnostics.
+8. Delayed windows are 5 ns by default; an additional median-based nHits threshold is applied.
+9. (v2.1) Delayed search window is 500 us (after the gap), configurable with --search-us.
+10. (v2.1) ALL delayed clusters are logged in the diagnostic file, with the columns
+   delayed_time_ns, passes_cuts, is_selected and overlaps_other_prompt. Only ONE cluster per
+   prompt is flagged is_selected / written to the candidates file: by default the one with the
+   most hits among those passing the vertex cuts (--selection max_nhits; the old behaviour,
+   closest to the prompt vertex, is --selection min_dr).
+11. (v2.1) A delayed cluster whose time window overlaps ANY other Stage-5 candidate window of
+   the spill (+ iso margin) is flagged overlaps_other_prompt and vetoed
+   (--keep-other-prompt-overlaps disables the veto). dt_next_prompt_us / dt_prev_prompt_us
+   (distance to the neighbouring Stage-5 candidates) are stored for every prompt.
 
 Time axes
 ---------
@@ -38,7 +50,7 @@ import awkward as ak
 import uproot
 
 sys.path.append("/scratch/elena/9Li")
-import functions_multilateration_wcte_version as functions_multilateration
+import functions_multilaterator_wcte_version as functions_multilateration
 
 
 BASE_DIR = "/scratch/elena/9Li/results"
@@ -297,8 +309,8 @@ def parse_args():
 
     # --- delayed search ---
     p.add_argument("--gap-us", type=float, default=5.0)
-    p.add_argument("--search-us", type=float, default=150.0)
-    p.add_argument("--window-ns", type=float, default=10.0)
+    p.add_argument("--search-us", type=float, default=500.0)
+    p.add_argument("--window-ns", type=float, default=5.0)
     p.add_argument("--nhits-min", type=int, default=10)
     p.add_argument("--nhits-max", type=int, default=50)
     p.add_argument("--median-threshold-factor", type=float, default=8.0,
@@ -310,6 +322,11 @@ def parse_args():
     p.add_argument("--dr-max-cm", type=float, default=20.0)
     p.add_argument("--legacy-nhits-cut", action="store_true",
                    help="v1 behaviour: apply nhits_max before the overlap merge")
+    p.add_argument("--selection", choices=["max_nhits", "min_dr"], default="max_nhits",
+                   help="which cluster (among those passing the cuts) is the delayed neutron of a prompt: "
+                        "the one with most hits, or the one closest to the prompt vertex (v2 behaviour)")
+    p.add_argument("--keep-other-prompt-overlaps", action="store_true",
+                   help="do NOT veto delayed clusters that overlap another Stage-5 candidate of the spill")
 
     p.add_argument("--outtag", default="")
     p.add_argument("--verbose", action="store_true")
@@ -349,6 +366,8 @@ def main():
     print(f"Delayed cluster        : {args.window_ns:g} ns, nHits {args.nhits_min}-{args.nhits_max}, "
           f"tRMS <= {args.rms_cut_ns:g} ns, burst veto: {not args.legacy_nhits_cut}")
     print(f"Delayed vertex         : chi2/ndof < {args.delayed_chi2_max:g}, dR < {args.dr_max_cm:g} cm")
+    print(f"Delayed selection      : {args.selection}   "
+          f"veto on overlap with other Stage-5 candidates: {not args.keep_other_prompt_overlaps}")
     print("=" * 80)
     print()
 
@@ -467,6 +486,7 @@ def main():
             prompt_ends = prompt_starts + args.prompt_window_ns
 
         group_indices = list(group.index)
+        pos_of = {idx: k for k, idx in enumerate(group_indices)}
         isolation_bad_indices = set()
         isolation_neighbor_counts = {idx: 0 for idx in group_indices}
 
@@ -548,6 +568,19 @@ def main():
                 continue
 
             # ----------------------------------------------------------
+            # Other Stage-5 candidates of this spill (any status)
+            # ----------------------------------------------------------
+            other_mask = np.ones(len(group_indices), dtype=bool)
+            other_mask[pos_of[prompt_index]] = False
+            other_starts = prompt_starts[other_mask]
+            other_ends = prompt_ends[other_mask]
+
+            later = other_starts[other_starts > prompt_abs_ns]
+            earlier = other_ends[other_ends < prompt_abs_ns]
+            dt_next_prompt_us = float((later.min() - prompt_abs_ns) / 1e3) if len(later) else np.inf
+            dt_prev_prompt_us = float((prompt_abs_ns - earlier.max()) / 1e3) if len(earlier) else np.inf
+
+            # ----------------------------------------------------------
             # Delayed search window
             # ----------------------------------------------------------
             search_start_ns = prompt_abs_ns + gap_ns
@@ -589,6 +622,7 @@ def main():
             prompt_z = get_prompt_vertex(prompt_row, "v_z_fine", "v_z")
 
             spatial = []
+            diag_by_cid = {}
 
             for candidate_id, candidate in enumerate(candidates):
 
@@ -606,14 +640,29 @@ def main():
                                        + (reco["delayed_y"] - prompt_y) ** 2
                                        + (reco["delayed_z"] - prompt_z) ** 2))
 
+                # Does this cluster coincide in time with another Stage-5 candidate?
+                c_start, c_end = candidate["time"], candidate["time"] + args.window_ns
+                overlaps_other = bool(np.any(
+                    (c_start <= other_ends + iso_margin_ns) & (c_end >= other_starts - iso_margin_ns)
+                )) if len(other_starts) else False
+
+                passes_cuts = bool(
+                    reco["fit_success"]
+                    and np.isfinite(reco["vertex_chi2_ndof"])
+                    and reco["vertex_chi2_ndof"] < args.delayed_chi2_max
+                    and np.isfinite(dR) and dR < args.dr_max_cm
+                    and not (overlaps_other and not args.keep_other_prompt_overlaps)
+                )
+
                 # every cluster is logged, whether or not it passes the cuts
-                diag_rows.append({
+                drow = {
                     "run": run, "spill_id": spill_id, "prompt_index": prompt_index,
                     "candidate_id": candidate_id,
                     "dR_cm": dR,
                     "fit_success": reco["fit_success"],
                     "delayed_nhits": candidate["nhits"],
                     "delayed_t_rms_ns": candidate["t_rms"],
+                    "n_overlapping_windows": candidate["n_overlapping_windows"],
                     "vertex_chi2": reco["vertex_chi2"],
                     "vertex_ndof": reco["vertex_ndof"],
                     "vertex_chi2_ndof": reco["vertex_chi2_ndof"],
@@ -623,27 +672,37 @@ def main():
                     "median_nhits_search": median_nhits,
                     "median_threshold": median_threshold,
                     "effective_nhits_min": effective_nhits_min,
+                    "delayed_time_ns": candidate["time"],
                     "delta_t_us": (candidate["time"] - prompt_abs_ns) / 1e3,
+                    "prompt_time_ns": prompt_abs_ns,
                     "prompt_x": prompt_x, "prompt_y": prompt_y, "prompt_z": prompt_z,
                     "delayed_x": reco["delayed_x"], "delayed_y": reco["delayed_y"],
                     "delayed_z": reco["delayed_z"],
                     "prompt_rel_ms": prompt_rel_ns / 1e6,
                     "n_iso_before": n_before, "n_iso_after": n_after,
                     "n_prompt_neighbors": n_neighbors,
-                })
+                    "dt_next_prompt_us": dt_next_prompt_us,
+                    "dt_prev_prompt_us": dt_prev_prompt_us,
+                    "overlaps_other_prompt": overlaps_other,
+                    "passes_cuts": passes_cuts,
+                    "is_selected": False,
+                }
+                diag_rows.append(drow)
+                diag_by_cid[candidate_id] = drow
 
-                if not reco["fit_success"]:
-                    continue
-                if not np.isfinite(reco["vertex_chi2_ndof"]) or reco["vertex_chi2_ndof"] >= args.delayed_chi2_max:
-                    continue
-                if not np.isfinite(dR) or dR >= args.dr_max_cm:
-                    continue
-
-                spatial.append({"candidate_id": candidate_id, "candidate": candidate, "reco": reco, "dR": dR})
+                if passes_cuts:
+                    spatial.append({"candidate_id": candidate_id, "candidate": candidate, "reco": reco, "dR": dR})
 
             n_spatial += len(spatial)
-            selected = min(spatial, key=lambda c: c["dR"]) if spatial else None
-            if selected is not None:
+
+            selected = None
+            if spatial:
+                if args.selection == "max_nhits":
+                    # most hits; ties -> closest to the prompt vertex
+                    selected = max(spatial, key=lambda c: (c["candidate"]["nhits"], -c["dR"]))
+                else:
+                    selected = min(spatial, key=lambda c: c["dR"])
+                diag_by_cid[selected["candidate_id"]]["is_selected"] = True
                 n_with_neutron += 1
 
             # ----------------------------------------------------------
@@ -665,6 +724,8 @@ def main():
                 "effective_nhits_min": effective_nhits_min,
                 "n_delayed_windows": len(raw), "n_delayed_clusters": len(candidates),
                 "n_delayed_spatial": len(spatial),
+                "dt_next_prompt_us": dt_next_prompt_us,
+                "dt_prev_prompt_us": dt_prev_prompt_us,
                 "n_delayed_candidates": int(selected is not None),
                 "has_delayed_neutron": selected is not None,
                 "n_iso_before": n_before, "n_iso_after": n_after,
@@ -695,6 +756,9 @@ def main():
                 "delayed_time_ns": cand["time"], "delayed_t_ms": cand["time"] / 1e6,
                 "delayed_nhits": cand["nhits"], "delayed_t_rms_ns": cand["t_rms"],
                 "n_overlapping_windows": cand["n_overlapping_windows"],
+                "n_clusters_passing_cuts": len(spatial),
+                "dt_next_prompt_us": dt_next_prompt_us,
+                "dt_prev_prompt_us": dt_prev_prompt_us,
                 "delayed_x": reco["delayed_x"], "delayed_y": reco["delayed_y"],
                 "delayed_z": reco["delayed_z"],
                 "vertex_chi2": reco["vertex_chi2"],

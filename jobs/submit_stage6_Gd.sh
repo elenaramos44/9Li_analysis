@@ -9,7 +9,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
-#SBATCH --time=3:00:00
+#SBATCH --time=6:00:00
 
 source /scratch/elena/setup_wcsim.sh
 
@@ -37,7 +37,7 @@ python3 "$SCRIPT" \
     --prompt-chi2-max 3 \
     --iso-margin-us 0.2 \
     --gap-us 5 \
-    --search-us 150 \
+    --search-us 500 \
     --window-ns 5 \
     --nhits-min 10 \
     --nhits-max 50 \
