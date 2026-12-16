@@ -40,6 +40,7 @@ python3 "$SCRIPT" \
     --window-ns 5 \
     --nhits-min 10 \
     --nhits-max 50 \
-    --dr-max-cm 20 \
+    --rms-cut-ns 2.5 \
+    --dr-max-cm 100 \
     $EXTRA_ARGS \
     --verbose

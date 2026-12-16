@@ -64,16 +64,16 @@ STAGE1_WINDOW_MS = 480.0   # Stage 1: t_start = t_end - 0.48e9
 # Delayed neutron sliding-window search
 # =============================================================================
 
-def find_delayed_candidates(times, search_stop_ns, window_ns, nhits_min, nhits_max, rms_cut_ns,):
+def find_delayed_candidates(times, search_stop_ns, window_ns, nhits_min,nhits_max, rms_cut_ns,):
+    
     """
     Search hit-aligned sliding windows using a sequential algorithm.
-    Each window starts at an available hit and spans window_ns.
-    If a window is rejected, advance by one hit.
-    If a window is accepted, advance to the first hit after the
-    accepted window to avoid overlapping candidates.
-    Only complete windows inside the search interval are considered.
-    Accepted windows must satisfy:
-        nhits_min <= nHits <= nhits_max
+    Windows are aligned to hit times and are defined as: [window_start, window_start + window_ns)
+    Rejected windows with fewer than nhits_min hits advance by one hit.
+    Windows with sufficient multiplicity are consumed entirely,
+    regardless of whether they pass the upper multiplicity and RMS cuts.
+    Accepted windows satisfy:
+        nhits_min <= nhits <= nhits_max
         tRMS <= rms_cut_ns
     """
 
@@ -91,24 +91,26 @@ def find_delayed_candidates(times, search_stop_ns, window_ns, nhits_min, nhits_m
         window_start = times[i]
         window_stop = window_start + window_ns
 
-        # Do not consider incomplete windows at the end of the search.
         if window_stop > search_stop_ns:
             break
 
-        j = np.searchsorted(times, window_stop, side="left",)
+        j = np.searchsorted(times, window_stop, side="left")
         nhits = j - i
 
-        # Reject windows outside the multiplicity range.
-        if nhits < nhits_min or nhits > nhits_max:
+        if nhits < nhits_min:
             i += 1
             continue
 
-        segment = times[i:j]
-        t_rms = float(np.std(segment))
+        # Consume the complete window, including rejected populations.
+        if nhits > nhits_max:
+            i = j
+            continue
 
-        # Reject windows failing the timing RMS requirement.
+        segment = times[i:j]
+        t_rms = float(np.std(segment, ddof=0))
+
         if t_rms > rms_cut_ns:
-            i += 1
+            i = j
             continue
 
         candidates.append({
@@ -120,7 +122,6 @@ def find_delayed_candidates(times, search_stop_ns, window_ns, nhits_min, nhits_m
             "n_overlapping_windows": 1,
         })
 
-        # Skip all hits belonging to the accepted candidate.
         i = j
 
     return candidates
@@ -293,7 +294,7 @@ def parse_args():
     p.add_argument("--nhits-max", type=int, default=50)
     #p.add_argument("--median-threshold-factor", type=float, default=8.0, help="Additional threshold: max(10, factor * median window multiplicity).")
     #p.add_argument("--median-threshold-floor", type=float, default=10.0, help="Floor for the additional median-based threshold.")
-    p.add_argument("--rms-cut-ns", type=float, default=10.0)
+    p.add_argument("--rms-cut-ns", type=float, default=2.5)
     p.add_argument("--delayed-chi2-max", type=float, default=float("inf"))
     p.add_argument("--dr-max-cm", type=float, default=20.0)
     #p.add_argument("--legacy-nhits-cut", action="store_true", help="v1 behaviour: apply nhits_max before the overlap merge")
