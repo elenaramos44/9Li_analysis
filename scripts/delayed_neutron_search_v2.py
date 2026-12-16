@@ -9,14 +9,17 @@ Changes with respect to v1
 3. Prompt isolation: reject BOTH Stage-5 prompt candidates in a spill when their
    prompt windows overlap or are separated by <= --iso-margin-us (default 0.2 us).
    The hit counts in the margins are retained as diagnostics only.
-4. Delayed vertex quality cut is configurable (--delayed-chi2-max, default 3).
-5. Burst veto: v1 rejected windows above nhits_max BEFORE the overlap merge, so
-   the shoulders of large bursts survived with exactly nhits_max hits (the spike
-   at nHits=50). Now the merge uses all windows and nhits_max is applied to the
-   representative. --legacy-nhits-cut restores the v1 behaviour.
+4. Delayed vertex quality cut is configurable (--delayed-chi2-max).
+5. Delayed search uses sequential hit-aligned sliding windows:
+   - Each window has a width of 5 ns by default.
+   - Each window starts at an available hit.
+   - Rejected windows advance by one hit.
+   - Accepted windows advance to the first hit after the accepted cluster.
+   - Accepted clusters must contain between nhits_min and nhits_max hits.
+   - No median-based multiplicity threshold or overlap deduplication is applied.
 6. Every prompt is logged with its status (Delayed_Li9_status_chunk_*.pkl).
 7. Uses the WCTE Stage-3 multilateration implementation and saves full fit diagnostics.
-8. Delayed windows are 5 ns by default; an additional median-based nHits threshold is applied.
+8. Delayed windows are 5 ns by default, with a direct multiplicity requirement of 10-50 hits.
 9. (v2.1) Delayed search window is 500 us (after the gap), configurable with --search-us.
 10. (v2.1) ALL delayed clusters are logged in the diagnostic file, with the columns
    delayed_time_ns, passes_cuts, is_selected and overlaps_other_prompt. Only ONE cluster per
@@ -61,88 +64,66 @@ STAGE1_WINDOW_MS = 480.0   # Stage 1: t_start = t_end - 0.48e9
 # Delayed neutron sliding-window search
 # =============================================================================
 
-def find_delayed_candidates(times, window_ns, nhits_min, rms_cut_ns, nhits_max=None):
+def find_delayed_candidates(times, search_stop_ns, window_ns, nhits_min, nhits_max, rms_cut_ns,):
     """
-    All hit-aligned sliding windows [t_i, t_i + window_ns) with
-    nhits >= nhits_min and tRMS <= rms_cut_ns.
+    Search hit-aligned sliding windows using a sequential algorithm.
+    Each window starts at an available hit and spans window_ns.
+    If a window is rejected, advance by one hit.
+    If a window is accepted, advance to the first hit after the
+    accepted window to avoid overlapping candidates.
+    Only complete windows inside the search interval are considered.
+    Accepted windows must satisfy:
+        nhits_min <= nHits <= nhits_max
+        tRMS <= rms_cut_ns
+    """
 
-    nhits_max=None -> no upper cut here (applied later, after the overlap merge).
-    """
     times = np.sort(np.asarray(times, dtype=float))
-    n = len(times)
-    if n == 0:
-        return []
 
-    stops = np.searchsorted(times, times + window_ns, side="left")
-    counts = stops - np.arange(n)
-
-    ok = counts >= nhits_min
-    if nhits_max is not None:
-        ok &= counts <= nhits_max
-
-    out = []
-    for i in np.nonzero(ok)[0]:
-        seg = times[i:stops[i]]
-        t_rms = float(np.std(seg))
-        if t_rms <= rms_cut_ns:
-            out.append({
-                "time": float(times[i]),
-                "nhits": int(counts[i]),
-                "t_rms": t_rms,
-                "start_index": int(i),
-                "stop_index": int(stops[i]),
-            })
-    return out
-
-
-def median_multiplicity_threshold(times, window_ns, factor=8.0, floor=10.0):
-    """
-    Compute max(floor, factor * median multiplicity) from hit-aligned
-    sliding windows across this prompt's delayed-search interval.
-
-    The median is taken over the hit-aligned window counts, including windows
-    with fewer than the final candidate minimum. This makes the definition
-    explicit and reproducible.
-    """
-    times = np.sort(np.asarray(times, dtype=float))
     if len(times) == 0:
-        return float(floor), np.nan
-
-    stops = np.searchsorted(times, times + window_ns, side="left")
-    counts = stops - np.arange(len(times))
-    median = float(np.median(counts))
-    return float(max(floor, factor * median)), median
-
-
-def deduplicate_candidates(candidates, window_ns):
-    """
-    Merge overlapping windows that describe the same light cluster.
-    Representative: highest nHits, then lowest tRMS, then earliest time.
-    """
-    if not candidates:
         return []
 
-    candidates = sorted(candidates, key=lambda c: c["time"])
+    candidates = []
+    i = 0
+    n_hits_total = len(times)
 
-    groups, current, current_end = [], [], -np.inf
-    for c in candidates:
-        start, end = c["time"], c["time"] + window_ns
-        if not current or start < current_end:
-            current.append(c)
-            current_end = max(current_end, end)
-        else:
-            groups.append(current)
-            current, current_end = [c], end
-    if current:
-        groups.append(current)
+    while i < n_hits_total:
 
-    out = []
-    for g in groups:
-        best = min(g, key=lambda c: (-c["nhits"], c["t_rms"], c["time"])).copy()
-        best["n_overlapping_windows"] = len(g)
-        out.append(best)
-    return out
+        window_start = times[i]
+        window_stop = window_start + window_ns
 
+        # Do not consider incomplete windows at the end of the search.
+        if window_stop > search_stop_ns:
+            break
+
+        j = np.searchsorted(times, window_stop, side="left",)
+        nhits = j - i
+
+        # Reject windows outside the multiplicity range.
+        if nhits < nhits_min or nhits > nhits_max:
+            i += 1
+            continue
+
+        segment = times[i:j]
+        t_rms = float(np.std(segment))
+
+        # Reject windows failing the timing RMS requirement.
+        if t_rms > rms_cut_ns:
+            i += 1
+            continue
+
+        candidates.append({
+            "time": float(window_start),
+            "nhits": int(nhits),
+            "t_rms": t_rms,
+            "start_index": int(i),
+            "stop_index": int(j),
+            "n_overlapping_windows": 1,
+        })
+
+        # Skip all hits belonging to the accepted candidate.
+        i = j
+
+    return candidates
 
 # =============================================================================
 # Delayed candidate reconstruction
@@ -294,9 +275,7 @@ def parse_args():
     p.add_argument("--fvtag", default="FV_1")
 
     # --- which prompts are searched ---
-    p.add_argument("--time-ref", choices=["stage1", "li9"], default="li9",
-                   help="zero of the prompt-time axis (stage1 = axis of the time-distribution plots, "
-                        "li9 = true start of the Li9 trigger window = spill end)")
+    p.add_argument("--time-ref", choices=["stage1", "li9"], default="li9", help="zero of the prompt-time axis (stage1 = axis of the time-distribution plots, li9 = true start of the Li9 trigger window = spill end)")
     p.add_argument("--li9-window-ms", type=float, default=500.0)
     p.add_argument("--prompt-min-ms", type=float, default=100.0)
     p.add_argument("--prompt-max-ms", type=float, default=500.0)
@@ -304,8 +283,7 @@ def parse_args():
     p.add_argument("--prompt-chi2-max", type=float, default=3.0)
 
     # --- prompt isolation ---
-    p.add_argument("--iso-margin-us", type=float, default=0.2,
-                   help="reject both prompt candidates if their time windows overlap or are separated by <= this")
+    p.add_argument("--iso-margin-us", type=float, default=0.2, help="reject both prompt candidates if their time windows overlap or are separated by <= this")
 
     # --- delayed search ---
     p.add_argument("--gap-us", type=float, default=5.0)
@@ -313,21 +291,15 @@ def parse_args():
     p.add_argument("--window-ns", type=float, default=5.0)
     p.add_argument("--nhits-min", type=int, default=10)
     p.add_argument("--nhits-max", type=int, default=50)
-    p.add_argument("--median-threshold-factor", type=float, default=8.0,
-                   help="Additional threshold: max(10, factor * median window multiplicity).")
-    p.add_argument("--median-threshold-floor", type=float, default=10.0,
-                   help="Floor for the additional median-based threshold.")
+    #p.add_argument("--median-threshold-factor", type=float, default=8.0, help="Additional threshold: max(10, factor * median window multiplicity).")
+    #p.add_argument("--median-threshold-floor", type=float, default=10.0, help="Floor for the additional median-based threshold.")
     p.add_argument("--rms-cut-ns", type=float, default=10.0)
     p.add_argument("--delayed-chi2-max", type=float, default=float("inf"))
     p.add_argument("--dr-max-cm", type=float, default=20.0)
-    p.add_argument("--legacy-nhits-cut", action="store_true",
-                   help="v1 behaviour: apply nhits_max before the overlap merge")
-    p.add_argument("--selection", choices=["max_nhits", "min_dr"], default="max_nhits",
-                   help="which cluster (among those passing the cuts) is the delayed neutron of a prompt: "
-                        "the one with most hits, or the one closest to the prompt vertex (v2 behaviour)")
-    p.add_argument("--keep-other-prompt-overlaps", action="store_true",
-                   help="do NOT veto delayed clusters that overlap another Stage-5 candidate of the spill")
-
+    #p.add_argument("--legacy-nhits-cut", action="store_true", help="v1 behaviour: apply nhits_max before the overlap merge")
+    p.add_argument("--selection", choices=["max_nhits", "min_dr"], default="max_nhits", help="which cluster (among those passing the cuts) is the delayed neutron of a prompt: the one with most hits, or the one closest to the prompt vertex (v2 behaviour)")
+    p.add_argument("--keep-other-prompt-overlaps", action="store_true", help="do NOT veto delayed clusters that overlap another Stage-5 candidate of the spill")
+    
     p.add_argument("--outtag", default="")
     p.add_argument("--verbose", action="store_true")
     return p.parse_args()
@@ -344,7 +316,7 @@ def main():
     gap_ns = args.gap_us * 1e3
     search_ns = args.search_us * 1e3
     iso_margin_ns = args.iso_margin_us * 1e3
-    max_prompt_rel_ns = min(args.prompt_max_ms * 1e6, trigger_end_ms * 1e6 - gap_ns - search_ns)
+    max_prompt_rel_ns = args.prompt_max_ms * 1e6
 
     print()
     print("=" * 80)
@@ -363,8 +335,10 @@ def main():
     )
     print(f"Isolation hit counts   : diagnostics only (not used as a selection cut)")
     print(f"Delayed search         : gap {args.gap_us:g} us, window {args.search_us:g} us")
-    print(f"Delayed cluster        : {args.window_ns:g} ns, nHits {args.nhits_min}-{args.nhits_max}, "
-          f"tRMS <= {args.rms_cut_ns:g} ns, burst veto: {not args.legacy_nhits_cut}")
+    print(f"Delayed search         : sequential hit-aligned sliding windows")
+    print(f"Delayed window width   : {args.window_ns:g} ns")
+    print(f"Delayed multiplicity   : {args.nhits_min}-{args.nhits_max} hits")
+    print(f"Delayed timing RMS     : <= {args.rms_cut_ns:g} ns")
     print(f"Delayed vertex         : chi2/ndof < {args.delayed_chi2_max:g}, dR < {args.dr_max_cm:g} cm")
     print(f"Delayed selection      : {args.selection}   "
           f"veto on overlap with other Stage-5 candidates: {not args.keep_other_prompt_overlaps}")
@@ -440,7 +414,7 @@ def main():
     spill_spans_ms = []
     iso_before_list, iso_after_list = [], []
 
-    n_windows = n_clusters = n_burst_rejected = n_spatial = n_with_neutron = 0
+    n_windows = n_clusters = n_spatial = n_with_neutron = 0
 
     for spill_id, group in df_prompts.groupby("spill_id", sort=True):
         spill_id = int(spill_id)
@@ -515,12 +489,21 @@ def main():
             rel_li9_ns = prompt_abs_ns - li9_start_ns
             prompt_rel_ns = rel_stage1_ns if args.time_ref == "stage1" else rel_li9_ns
 
+            prompt_end_ns = float(prompt_ends[pos_of[prompt_index]])
+            prompt_duration_ns = prompt_end_ns - prompt_abs_ns
+            prompt_end_rel_ns = prompt_rel_ns + prompt_duration_ns
+            delayed_search_end_rel_ns = (prompt_end_rel_ns + gap_ns + search_ns)
+
+
+
             status = "ok"
             n_before = n_after = n_neighbors = -1
 
             if prompt_rel_ns < prompt_min_ns:
                 status = "too_early"
             elif prompt_rel_ns > max_prompt_rel_ns:
+                status = "too_late"
+            elif delayed_search_end_rel_ns > trigger_end_ms * 1e6:
                 status = "too_late"
             elif has_quality and not (
                 bool(prompt_row["fit_success"])
@@ -530,7 +513,7 @@ def main():
                 status = "bad_prompt_fit"
             else:
                 t0 = prompt_abs_ns
-                t1 = t0 + args.prompt_window_ns
+                t1 = prompt_end_ns
 
                 # Keep hit counts around the prompt as diagnostics only.
                 # They do not determine whether the prompt is isolated.
@@ -583,38 +566,27 @@ def main():
             # ----------------------------------------------------------
             # Delayed search window
             # ----------------------------------------------------------
-            search_start_ns = prompt_abs_ns + gap_ns
+            # Get the actual end time of the current Stage-5 prompt candidate.
+            prompt_end_ns = float(prompt_ends[pos_of[prompt_index]])
+
+            # Start the delayed search after the gap following the prompt.
+            search_start_ns = prompt_end_ns + gap_ns
             search_stop_ns = search_start_ns + search_ns
 
+            # Select hits inside the delayed search interval [start, stop).
             sl = np.searchsorted(spill_times, search_start_ns, side="left")
             sr = np.searchsorted(spill_times, search_stop_ns, side="left")
+
             search_times = spill_times[sl:sr]
             search_mpmt = spill_mpmt[sl:sr]
             search_pmt = spill_pmt[sl:sr]
 
-            coverage_us = float((np.max(search_times) - search_start_ns) / 1e3) if len(search_times) else 0.0
+            coverage_us = (float((np.max(search_times) - search_start_ns) / 1e3) if len(search_times) else 0.0)
 
-            median_threshold, median_nhits = median_multiplicity_threshold(
-                search_times, args.window_ns,
-                factor=args.median_threshold_factor,
-                floor=args.median_threshold_floor,
-            )
-            # Apply the slide's additional criterion as a strict nHits threshold.
-            effective_nhits_min = max(
-                args.nhits_min, int(np.floor(median_threshold)) + 1
-            )
-            raw = find_delayed_candidates(
-                search_times, args.window_ns, effective_nhits_min, args.rms_cut_ns,
-                nhits_max=args.nhits_max if args.legacy_nhits_cut else None,
-            )
+            raw = find_delayed_candidates(search_times, search_stop_ns, args.window_ns, args.nhits_min, args.nhits_max, args.rms_cut_ns,)
             n_windows += len(raw)
-
-            merged = deduplicate_candidates(raw, args.window_ns)
-            if args.legacy_nhits_cut:
-                candidates = merged
-            else:
-                candidates = [c for c in merged if c["nhits"] <= args.nhits_max]
-                n_burst_rejected += len(merged) - len(candidates)
+            # The sequential search already avoids overlapping candidates.
+            candidates = raw
             n_clusters += len(candidates)
 
             prompt_x = get_prompt_vertex(prompt_row, "v_x_fine", "v_x")
@@ -669,11 +641,11 @@ def main():
                     "vertex_p_value": reco["vertex_p_value"],
                     "n_hits_used": reco["n_hits_used"],
                     "fit_error": reco["fit_error"],
-                    "median_nhits_search": median_nhits,
-                    "median_threshold": median_threshold,
-                    "effective_nhits_min": effective_nhits_min,
+                    #"median_nhits_search": median_nhits,
+                    #"median_threshold": median_threshold,
+                    #"effective_nhits_min": effective_nhits_min,
                     "delayed_time_ns": candidate["time"],
-                    "delta_t_us": (candidate["time"] - prompt_abs_ns) / 1e3,
+                    "delta_t_us": (candidate["time"] - prompt_end_ns) / 1e3,
                     "prompt_time_ns": prompt_abs_ns,
                     "prompt_x": prompt_x, "prompt_y": prompt_y, "prompt_z": prompt_z,
                     "delayed_x": reco["delayed_x"], "delayed_y": reco["delayed_y"],
@@ -714,14 +686,14 @@ def main():
                 "prompt_t_ms": prompt_abs_ns / 1e6, "prompt_t_rel_ms": prompt_rel_ns / 1e6,
                 "prompt_rel_stage1_ms": rel_stage1_ns / 1e6,
                 "prompt_rel_li9_ms": rel_li9_ns / 1e6,
-                "prompt_end_ns": prompt_abs_ns + args.prompt_window_ns,
+                "prompt_end_ns": prompt_end_ns,
                 "search_start_ns": search_start_ns, "search_stop_ns": search_stop_ns,
                 "search_start_ms": search_start_ns / 1e6, "search_stop_ms": search_stop_ns / 1e6,
                 "gap_us": args.gap_us, "search_us": args.search_us,
                 "coverage_us": coverage_us, "n_raw_hits_in_search": len(search_times),
-                "median_nhits_search": median_nhits,
-                "median_threshold": median_threshold,
-                "effective_nhits_min": effective_nhits_min,
+                #"median_nhits_search": median_nhits,
+                #"median_threshold": median_threshold,
+                #"effective_nhits_min": effective_nhits_min,
                 "n_delayed_windows": len(raw), "n_delayed_clusters": len(candidates),
                 "n_delayed_spatial": len(spatial),
                 "dt_next_prompt_us": dt_next_prompt_us,
@@ -748,11 +720,11 @@ def main():
                 "candidate_id": selected["candidate_id"],
                 "prompt_time_ns": prompt_abs_ns, "prompt_time_rel_ns": prompt_rel_ns,
                 "prompt_t_ms": prompt_abs_ns / 1e6, "prompt_t_rel_ms": prompt_rel_ns / 1e6,
-                "prompt_end_ns": prompt_abs_ns + args.prompt_window_ns,
+                "prompt_end_ns": prompt_end_ns,
                 "prompt_x": prompt_x, "prompt_y": prompt_y, "prompt_z": prompt_z,
                 "search_start_ns": search_start_ns, "search_stop_ns": search_stop_ns,
                 "gap_us": args.gap_us, "search_us": args.search_us,
-                "delta_t_us": (cand["time"] - prompt_abs_ns) / 1e3,
+                "delta_t_us": (cand["time"] - prompt_end_ns) / 1e3,
                 "delayed_time_ns": cand["time"], "delayed_t_ms": cand["time"] / 1e6,
                 "delayed_nhits": cand["nhits"], "delayed_t_rms_ns": cand["t_rms"],
                 "n_overlapping_windows": cand["n_overlapping_windows"],
@@ -767,9 +739,9 @@ def main():
                 "vertex_p_value": reco["vertex_p_value"],
                 "fit_success": reco["fit_success"], "n_hits_used": reco["n_hits_used"],
                 "fit_error": reco["fit_error"],
-                "median_nhits_search": median_nhits,
-                "median_threshold": median_threshold,
-                "effective_nhits_min": effective_nhits_min,
+                #"median_nhits_search": median_nhits,
+                #"median_threshold": median_threshold,
+                #"effective_nhits_min": effective_nhits_min,
                 "dR_cm": selected["dR"],
                 "coverage_us": coverage_us, "n_raw_hits_in_search": len(search_times),
             }
@@ -805,19 +777,11 @@ def main():
     print("=" * 80)
     n_total = sum(status_counter.values())
     print(f"Stage-5 prompts in chunk                 : {n_total}")
-    for key in (
-        "too_early",
-        "too_late",
-        "bad_prompt_fit",
-        "not_isolated_candidates",
-        "no_raw_hits",
-        "ok",
-    ):
+    for key in ("too_early", "too_late", "bad_prompt_fit","not_isolated_candidates","no_raw_hits","ok"):
         print(f"  {key:22s}                 : {status_counter.get(key, 0)}")
-    print(f"Delayed windows (>= {args.nhits_min} hits)               : {n_windows}")
+        
+    print(f"Delayed candidates found                 : {n_windows}")
     print(f"Delayed clusters kept                    : {n_clusters}")
-    if not args.legacy_nhits_cut:
-        print(f"Clusters rejected as bursts (> {args.nhits_max} hits)  : {n_burst_rejected}")
     print(f"Clusters passing chi2 & dR               : {n_spatial}")
     print(f"Prompts with selected neutron            : {n_with_neutron}")
 
